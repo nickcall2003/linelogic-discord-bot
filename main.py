@@ -1314,7 +1314,7 @@ def _play_embed(p, state: str) -> discord.Embed:
     embed = discord.Embed(title=title[:256], description=desc, color=color, timestamp=now_utc())
     embed.add_field(name="Sport", value=str(p.get("sport", "")).upper(), inline=True)
     if isinstance(stake, (int, float)):
-        embed.add_field(name="Stake", value=f"{stake:g}u", inline=True)
+        embed.add_field(name="Stake", value=f"{stake:g}u" + (" (half)" if p.get("caution") else ""), inline=True)
     if isinstance(p.get("edge_pct"), (int, float)):
         embed.add_field(name="Edge", value=f"**+{p['edge_pct']:.1f}%**", inline=True)
     if isinstance(p.get("prob"), (int, float)):
@@ -1325,6 +1325,10 @@ def _play_embed(p, state: str) -> discord.Embed:
     pt = _playable_txt(p)
     if pt and state not in ("win", "loss", "push"):
         embed.add_field(name="Playable to", value=f"**{pt}**", inline=True)
+    if p.get("caution") and state not in ("win", "loss", "push"):
+        embed.add_field(name="⚠️ Half stake",
+                        value=f"{str(p['caution'])[:900]}. The edge is still there, so it posts, sized down.",
+                        inline=False)
     if state == "moved":
         now = p.get("close_num")
         now_txt = _fmt_line(now) if kind == "spread" else _fmt_price(now)
