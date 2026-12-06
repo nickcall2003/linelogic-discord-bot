@@ -322,23 +322,37 @@ async def build_daily_card():
             slate = await fetch_json(session, "/api/slate", timeout=25)
         except Exception:
             log.warning("daily card: slate fetch failed")
-        data = {}
+        # The card shows the OFFICIAL plays (the ones locked on the site's
+        # Today's Plays and graded at their posted price), so Discord and the
+        # website never disagree about what "the play" is.
+        official = None
         try:
-            data = await fetch_json(session, "/api/picks/quick", timeout=40)
+            official = await fetch_json(session, "/api/plays",
+                                        params={"date": _ct_today().isoformat()}, timeout=25)
         except Exception:
-            # Board fetch failed (slow enrichment or backend hiccup). If we at
-            # least have the slate, still post something useful rather than
-            # skipping the day entirely.
-            log.warning("daily card: picks fetch failed; falling back to slate only")
-            if not slate:
-                return None, None
+            log.warning("daily card: /api/plays fetch failed")
+        data = {}
+        if official is None:
+            try:
+                data = await fetch_json(session, "/api/picks/quick", timeout=40)
+            except Exception:
+                # Board fetch failed (slow enrichment or backend hiccup). If we at
+                # least have the slate, still post something useful rather than
+                # skipping the day entirely.
+                log.warning("daily card: picks fetch failed; falling back to slate only")
+                if not slate:
+                    return None, None
 
-    picks = data.get("picks", []) or []
-    edges = [p for p in picks
-             if isinstance(p.get("edge_pct"), (int, float))
-             and p["edge_pct"] >= DAILY_MIN_EDGE
-             and p.get("market_odds") is not None]
-    edges.sort(key=lambda p: p["edge_pct"], reverse=True)
+    if official is not None:
+        edges = [dict(p, market_odds=p.get("price")) for p in (official.get("plays") or [])
+                 if not p.get("result")]
+    else:
+        picks = data.get("picks", []) or []
+        edges = [p for p in picks
+                 if isinstance(p.get("edge_pct"), (int, float))
+                 and p["edge_pct"] >= DAILY_MIN_EDGE
+                 and p.get("market_odds") is not None]
+    edges.sort(key=lambda p: p.get("edge_pct") or 0, reverse=True)
     edges = edges[:DAILY_MAX_PLAYS]
 
     counts = (slate.get("counts") or {})
@@ -351,25 +365,34 @@ async def build_daily_card():
     if edges:
         embed = discord.Embed(
             title="📈 Today's Line Logic Model",
-            description=f"Top {len(edges)} value play{'s' if len(edges) != 1 else ''} the model found today.",
+            description=(f"{len(edges)} official play{'s' if len(edges) != 1 else ''} posted so far today, locked and "
+                         f"graded at these prices. More post through the day as the model finds them."
+                         if official is not None else
+                         f"Top {len(edges)} value play{'s' if len(edges) != 1 else ''} the model found today."),
             color=LL.RECAP,
             timestamp=now_utc(),
         )
         for p in edges:
             prob_pct = round((p.get("prob") or 0) * 100)
-            edge = p.get("edge_pct")
+            edge = p.get("edge_pct") or 0
+            extra = ""
+            if official is not None:
+                pt = _playable_txt(p)
+                st = p.get("stake_u")
+                extra = (f" • {st:g}u" if isinstance(st, (int, float)) else "") + (f" • playable to **{pt}**" if pt else "")
             embed.add_field(
                 name=f"{p.get('pick','—')}  ({str(p.get('sport','')).upper()})",
                 value=(f"{p.get('match','')}\n"
                        f"Model: **{prob_pct}%** • Market: {_fmt_odds(p.get('market_odds'))} "
-                       f"• Edge: **+{edge:.1f}%**"),
+                       f"• Edge: **+{edge:.1f}%**{extra}"),
                 inline=False,
             )
     else:
         embed = discord.Embed(
             title="📈 Today's Line Logic Model",
-            description=("No qualifying edges today — the model didn't find value "
-                         "worth posting at current prices. No play is better than a bad play."),
+            description=("No official plays posted yet today. The model only posts when it finds a real edge "
+                         "at a real price, and they land in the alerts channel the moment it does. "
+                         "No play is better than a bad play."),
             color=BRAND_COLOR,
             timestamp=now_utc(),
         )
@@ -1011,7 +1034,12 @@ async def _before_results_post():
 #   Edge  (EDGE_MIN..WHALE_MIN) -> #edge-alerts, sport role
 # Dedupes per day so nothing double-posts, and a play only fires in ONE tier.
 
-EDGE_ALERTS_ENABLED = os.environ.get("EDGE_ALERTS_ENABLED", "1") == "1"
+# Raw model-edge scanner (every pick with a 4%+ edge, official play or not). Off by
+# default since the official plays feed below replaces it: the site's plays use
+# stricter rules (price -250..+250, 2-15 pt edge, spreads in football/basketball,
+# huge "edges" treated as stale lines), and two alert streams that disagree hurt
+# trust. Set EDGE_ALERTS_ENABLED=1 to bring the raw scanner back.
+EDGE_ALERTS_ENABLED = os.environ.get("EDGE_ALERTS_ENABLED", "0") == "1"
 WHALE_MIN = float(os.environ.get("WHALE_MIN", "12"))    # >= this = whale
 EDGE_MIN = float(os.environ.get("EDGE_MIN", "4"))       # this..WHALE_MIN = regular edge
 EDGE_ALERT_INTERVAL_MIN = int(os.environ.get("EDGE_ALERT_INTERVAL_MIN", "90"))
@@ -1170,6 +1198,285 @@ async def _before_edge_alerts():
 
 
 # ---------- Slash commands ----------
+
+# ---------- Official plays feed (the plays the website posts and locks) ----------
+# The ONE alert stream: every play Line Logic posts on Today's Plays lands here
+# once, with its stake, edge, the model's line and the "playable to" number (the
+# worst line/price that still has the minimum edge). Each alert carries a
+# "Track it" button that copies the play into the member's /mystats record at
+# the posted number, and an "Open on Line Logic" link. The message then keeps
+# itself current: if the market moves past the playable-to number it says so,
+# and when the game is graded it turns into the receipt (WON/LOST, units).
+# While this feed runs, the backend's plain webhook alert stands down (the bot
+# polls /api/plays with an X-LL-Bot header, which the backend sees), so plays
+# never double-post. Top plays (TOP_PLAY_UNITS+) go to the whale channel.
+
+PLAYS_FEED_ENABLED = os.environ.get("PLAYS_FEED_ENABLED", "1") == "1"
+PLAYS_FEED_INTERVAL_MIN = int(os.environ.get("PLAYS_FEED_INTERVAL_MIN", "3"))
+PLAYS_CHANNEL_ID = int(os.environ.get("CHANNEL_PLAYS") or os.environ.get("CHANNEL_EDGE_ALERTS")
+                       or os.environ.get("CHANNEL_DAILY_MODEL") or "0")
+TOP_PLAY_UNITS = float(os.environ.get("TOP_PLAY_UNITS", "2"))
+SITE_URL = os.environ.get("SITE_URL", "https://www.thelinelogic.com").rstrip("/")
+_PLAYS_STATE_PATH = os.environ.get("PLAYS_STATE_PATH", "plays_state.json")
+_plays_state = {"seen": [], "msgs": {}}
+_plays_booted = False
+
+
+def _plays_state_load():
+    global _plays_booted
+    try:
+        with open(_PLAYS_STATE_PATH) as f:
+            d = _json.load(f)
+        _plays_state["seen"] = list(d.get("seen") or [])[-2000:]
+        _plays_state["msgs"] = dict(d.get("msgs") or {})
+        _plays_booted = True          # we have history: alert anything new right away
+    except Exception:
+        pass
+
+
+def _plays_state_save():
+    try:
+        msgs = dict(list(_plays_state["msgs"].items())[-400:])
+        with open(_PLAYS_STATE_PATH + ".tmp", "w") as f:
+            _json.dump({"seen": _plays_state["seen"][-2000:], "msgs": msgs}, f)
+        os.replace(_PLAYS_STATE_PATH + ".tmp", _PLAYS_STATE_PATH)
+    except Exception:
+        log.warning("plays state save failed", exc_info=True)
+
+
+def _ct_today():
+    return (datetime.now(timezone.utc) - timedelta(hours=6)).date()
+
+
+def _play_key(p) -> str:
+    return f"{p.get('sport')}|{p.get('ref')}|{p.get('kind')}"
+
+
+def _fmt_line(x):
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return "—"
+    if abs(x) < 0.01:
+        return "PK"
+    return f"+{x:g}" if x > 0 else f"{x:g}"
+
+
+def _fmt_price(v):
+    try:
+        v = int(round(float(v)))
+    except (TypeError, ValueError):
+        return "—"
+    if abs(v) == 100:
+        return "EVEN"
+    return f"+{v}" if v > 0 else str(v)
+
+
+def _playable_txt(p):
+    if p.get("kind") == "spread" and p.get("buy_line") is not None:
+        return f"{_fmt_line(p['buy_line'])} (-110)"
+    if p.get("buy_price") is not None:
+        return _fmt_price(p["buy_price"])
+    return None
+
+
+def _play_state(p) -> str:
+    """'win' | 'loss' | 'push' | 'moved' | 'live'."""
+    if p.get("result") in ("win", "loss", "push"):
+        return p["result"]
+    now = p.get("close_num")
+    if now is None:
+        return "live"
+    if p.get("kind") == "spread" and p.get("buy_line") is not None:
+        return "moved" if float(now) < float(p["buy_line"]) - 1e-9 else "live"
+    if p.get("kind") != "spread" and p.get("buy_price") is not None:
+        return "moved" if float(now) < float(p["buy_price"]) else "live"
+    return "live"
+
+
+def _play_embed(p, state: str) -> discord.Embed:
+    pick = p.get("pick") or "—"
+    price = _fmt_price(p.get("price"))
+    stake = p.get("stake_u")
+    kind = p.get("kind")
+    if state in ("win", "loss", "push"):
+        u = p.get("units") or 0
+        head = {"win": f"✅ WON {u:+.2f}u", "loss": f"❌ LOST {u:+.2f}u", "push": "➖ PUSH"}[state]
+        title = f"{head} — {pick} {price}"
+        color = LL.for_result(state)
+    else:
+        top = isinstance(stake, (int, float)) and stake >= TOP_PLAY_UNITS
+        title = f"{'🐋 Top play' if top else '🎯 Official play'} — {pick} {price}"
+        color = LL.NOEDGE if state == "moved" else (LL.RECAP if top else LL.LIVE)
+    desc = f"**{p.get('match', '')}**"
+    if p.get("event_time"):
+        desc += f" · {p['event_time']}"
+    embed = discord.Embed(title=title[:256], description=desc, color=color, timestamp=now_utc())
+    embed.add_field(name="Sport", value=str(p.get("sport", "")).upper(), inline=True)
+    if isinstance(stake, (int, float)):
+        embed.add_field(name="Stake", value=f"{stake:g}u", inline=True)
+    if isinstance(p.get("edge_pct"), (int, float)):
+        embed.add_field(name="Edge", value=f"**+{p['edge_pct']:.1f}%**", inline=True)
+    if isinstance(p.get("prob"), (int, float)):
+        lab = "to cover" if kind == "spread" else ("draw" if kind == "draw" else "to win")
+        embed.add_field(name="Model", value=f"{round(p['prob'] * 100)}% {lab}", inline=True)
+    if kind == "spread" and p.get("model_line") is not None:
+        embed.add_field(name="Model line", value=_fmt_line(p["model_line"]), inline=True)
+    pt = _playable_txt(p)
+    if pt and state not in ("win", "loss", "push"):
+        embed.add_field(name="Playable to", value=f"**{pt}**", inline=True)
+    if state == "moved":
+        now = p.get("close_num")
+        now_txt = _fmt_line(now) if kind == "spread" else _fmt_price(now)
+        embed.add_field(name="⚠️ Line moved",
+                        value=(f"Now **{now_txt}**, past the playable-to number: not a play at this price. "
+                               f"If you already have it, you hold a better number than the market."),
+                        inline=False)
+    if state in ("win", "loss", "push") and p.get("close"):
+        bc = p.get("beat_close")
+        clv = " ✓ beat the close" if bc is True else (" · closed better" if bc is False else "")
+        embed.add_field(name="Close", value=f"{p['close']}{clv}", inline=True)
+    embed.set_footer(text="Locked when posted • graded at this price • thelinelogic.com")
+    return embed
+
+
+class TrackPlayButton(discord.ui.DynamicItem[discord.ui.Button],
+                      template=r"llplay:(?P<sport>[a-z]+):(?P<ref>[A-Za-z0-9_\-]+):(?P<kind>[a-z]+)"):
+    """'Track it' on a play alert: copies the official play into the member's
+    capper record at the posted number. Survives bot restarts (dynamic item)."""
+
+    def __init__(self, sport: str, ref: str, kind: str):
+        super().__init__(discord.ui.Button(label="Track it", emoji="✅", style=discord.ButtonStyle.success,
+                                           custom_id=f"llplay:{sport}:{ref}:{kind}"[:100]))
+        self.sport, self.ref, self.kind = sport, ref, kind
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["sport"], match["ref"], match["kind"])
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        body = {"user_id": str(interaction.user.id), "username": interaction.user.display_name,
+                "sport": self.sport, "ref": self.ref, "kind": self.kind}
+        try:
+            async with aiohttp.ClientSession() as session:
+                data = await post_json(session, "/api/capper/track-play", body, timeout=15)
+        except Exception:
+            log.warning("track-play failed", exc_info=True)
+            await interaction.followup.send("Couldn't reach Line Logic — try again in a moment.", ephemeral=True)
+            return
+        if not data.get("ok"):
+            await interaction.followup.send(data.get("message") or "Couldn't track that one.", ephemeral=True)
+            return
+        price = _fmt_price(data.get("market_odds"))
+        if data.get("duplicate"):
+            msg = f"Already in your record: **{data.get('pick')}** {price}."
+        else:
+            msg = (f"Tracked: **{data.get('pick')}** {price} · {data.get('stake_units'):g}u, at the posted number. "
+                   f"It grades itself when the game ends. `/mystats` for your record.")
+        await interaction.followup.send(msg, ephemeral=True)
+
+
+def _play_view(p, graded: bool) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    if not graded and p.get("kind") in ("spread", "moneyline"):
+        v.add_item(TrackPlayButton(str(p.get("sport")), str(p.get("ref")), str(p.get("kind"))))
+    v.add_item(discord.ui.Button(label="Open on Line Logic", url=f"{SITE_URL}/#plays"))
+    return v
+
+
+async def _fetch_plays(session, day) -> dict:
+    url = f"{LINE_LOGIC_API_BASE}/api/plays"
+    headers = {"X-LL-Bot": "plays"}
+    if LINE_LOGIC_API_KEY:
+        headers["Authorization"] = f"Bearer {LINE_LOGIC_API_KEY}"
+    async with session.get(url, params={"date": day.isoformat()}, headers=headers,
+                           timeout=aiohttp.ClientTimeout(total=25)) as resp:
+        resp.raise_for_status()
+        return await resp.json()
+
+
+async def scan_plays() -> int:
+    """Post new official plays; keep earlier alerts current (line moved / graded)."""
+    global _plays_booted
+    today = _ct_today()
+    plays = []
+    async with aiohttp.ClientSession() as session:
+        for d in (today - timedelta(days=1), today):
+            try:
+                data = await _fetch_plays(session, d)
+                plays.extend(data.get("plays") or [])
+            except Exception:
+                log.warning("plays feed: fetch %s failed", d)
+    seen = set(_plays_state["seen"])
+    posted = 0
+    if not _plays_booted:
+        # first run with no saved state (fresh deploy): don't re-announce plays
+        # that already went out; just start watching from here
+        for p in plays:
+            seen.add(_play_key(p))
+        _plays_state["seen"] = list(seen)
+        _plays_booted = True
+        _plays_state_save()
+        return 0
+    main_ch = await _resolve_channel(PLAYS_CHANNEL_ID)
+    whale_ch = await _resolve_channel(EDGE_ALERTS_CHANNEL_ID)
+    for p in sorted(plays, key=lambda x: -(x.get("edge_pct") or 0)):
+        key = _play_key(p)
+        state = _play_state(p)
+        if key not in seen:
+            seen.add(key)
+            if p.get("result"):
+                continue                      # graded before we ever saw it
+            stake = p.get("stake_u")
+            top = isinstance(stake, (int, float)) and stake >= TOP_PLAY_UNITS
+            ch = (whale_ch if (top and whale_ch) else main_ch)
+            if ch is None:
+                continue
+            mention = role_mention(str(p.get("sport", "")).lower())
+            if top and role_mention("whale"):
+                mention = " ".join(m for m in (role_mention("whale"), mention) if m)
+            try:
+                msg = await ch.send(content=mention or None, embed=_play_embed(p, state),
+                                    view=_play_view(p, graded=False))
+                _plays_state["msgs"][key] = {"ch": ch.id, "msg": msg.id, "state": state}
+                posted += 1
+                await asyncio.sleep(1)
+            except Exception:
+                log.warning("play alert send failed", exc_info=True)
+            continue
+        ref = _plays_state["msgs"].get(key)
+        if not ref or ref.get("state") == state or ref.get("state") in ("win", "loss", "push"):
+            continue
+        try:
+            ch = await _resolve_channel(ref["ch"])
+            msg = await ch.fetch_message(ref["msg"])
+            graded = state in ("win", "loss", "push")
+            await msg.edit(embed=_play_embed(p, state), view=_play_view(p, graded=graded))
+            ref["state"] = state
+            await asyncio.sleep(1)
+        except Exception:
+            log.warning("play alert edit failed", exc_info=True)
+            ref["state"] = state               # don't retry a deleted message forever
+    _plays_state["seen"] = list(seen)
+    _plays_state_save()
+    if posted:
+        await bot_log(f"Posted {posted} new official play(s).")
+    return posted
+
+
+@tasks.loop(minutes=PLAYS_FEED_INTERVAL_MIN)
+async def plays_feed_loop():
+    try:
+        await scan_plays()
+    except Exception:
+        log.exception("plays feed failed")
+
+
+@plays_feed_loop.before_loop
+async def _before_plays_feed():
+    await bot.wait_until_ready()
+
 
 @bot.tree.command(name="ev", description="Expected value calculator — compare your sportsbook's odds to a win probability")
 @app_commands.checks.cooldown(6, 60.0, key=lambda i: i.user.id)  # board scan
@@ -1836,6 +2143,7 @@ async def help_command(interaction: discord.Interaction):
     e.add_field(
         name="🧾 Track record",
         value=("`/record` — verified W-L, units and ROI\n"
+               "✅ **Track it** on any official play alert — one tap, at the posted number\n"
                "`/track` — log a pick to your own slip\n"
                "`/mystats` — your personal capper record\n"
                "`/cappers` — the community leaderboard\n"
@@ -2097,6 +2405,9 @@ async def tournament_command(interaction: discord.Interaction,
 
     meta = data.get("tournament") or {}
     tname = meta.get("name") or "Capper Showdown"
+    if data.get("error"):
+        await interaction.followup.send(f"Tournament board error: `{data['error']}`")
+        return
     cappers = data.get("cappers", [])
     if not cappers:
         building = data.get("building", 0)
@@ -2159,7 +2470,8 @@ async def tournamentreset_command(interaction: discord.Interaction,
             await interaction.followup.send("Couldn't reset the tournament — try again shortly.", ephemeral=True)
             return
     if not data.get("ok"):
-        await interaction.followup.send("Reset failed on the server.", ephemeral=True)
+        err = data.get("error") or "unknown error"
+        await interaction.followup.send(f"Reset failed: `{err}`", ephemeral=True)
         return
     t = data.get("tournament") or {}
     start = (t.get("start_at") or "")[:19].replace("T", " ")
@@ -2693,6 +3005,22 @@ async def record_command(interaction: discord.Interaction):
     if isinstance(units, (int, float)):
         desc += f"\n**{units:+.2f}u** on graded wagers (30d)"
 
+    official = None
+    try:
+        async with aiohttp.ClientSession() as session:
+            official = (await fetch_json(session, "/api/plays", timeout=20)).get("record")
+    except Exception:
+        official = None
+    if official and (official.get("w") or official.get("l")):
+        ou = official.get("units") or 0
+        roi_o = official.get("roi_pct")
+        bc = official.get("beat_close_pct")
+        desc = (f"**Official plays: {official['w']}-{official['l']}"
+                f"{'-' + str(official['pushes']) if official.get('pushes') else ''} · {ou:+.2f}u**"
+                f"{f' · {roi_o:+.1f}% ROI' if isinstance(roi_o, (int, float)) else ''}"
+                f"{f' · beat the close {bc:g}%' if isinstance(bc, (int, float)) else ''}"
+                f"\nLocked when posted, graded at the posted price. Full record: {SITE_URL}/#verify"
+                f"\n\nEvery model pick, graded: " + desc)
     embed = discord.Embed(
         title="📈 Line Logic — Verified Track Record",
         description=desc,
@@ -2811,6 +3139,11 @@ async def on_ready():
         bot.add_view(TicketPanel())
     except Exception:
         log.warning("ticket panel view registration failed", exc_info=True)
+    try:
+        bot.add_dynamic_items(TrackPlayButton)       # "Track it" works across restarts
+    except Exception:
+        log.warning("track button registration failed", exc_info=True)
+    _plays_state_load()
     bot.tree.copy_global_to(guild=guild)
     synced = await bot.tree.sync(guild=guild)
     log.info("Logged in as %s. Synced %d commands to guild %s", bot.user, len(synced), GUILD_ID)
@@ -2832,6 +3165,9 @@ async def on_ready():
     if EDGE_ALERTS_ENABLED and (EDGE_ALERTS_CHANNEL_ID or EDGE_CHANNEL_ID) and not edge_alert_loop.is_running():
         edge_alert_loop.start()
         log.info("Alerts every %d min (edge>=%.0f%%, whale>=%.0f%%)", EDGE_ALERT_INTERVAL_MIN, EDGE_MIN, WHALE_MIN)
+    if PLAYS_FEED_ENABLED and PLAYS_CHANNEL_ID and not plays_feed_loop.is_running():
+        plays_feed_loop.start()
+        log.info("Official plays feed every %d min -> channel %s", PLAYS_FEED_INTERVAL_MIN, PLAYS_CHANNEL_ID)
     if LADDER_POST_ENABLED and not ladder_post_loop.is_running():
         ladder_post_loop.start()
         log.info("Ladder post scheduled for %02d:10 UTC", LADDER_POST_HOUR_UTC)
