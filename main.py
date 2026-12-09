@@ -709,90 +709,111 @@ RESULTS_POST_ENABLED = os.environ.get("RESULTS_POST_ENABLED", "1") == "1"
 RESULTS_POST_HOUR_UTC = int(os.environ.get("RESULTS_POST_HOUR_UTC", "14"))  # ~9am CT
 
 
+def _fmt_odds(o) -> str:
+    try:
+        o = int(o)
+    except Exception:
+        return ""
+    return "EVEN" if abs(o) == 100 else (f"+{o}" if o > 0 else f"\u2212{abs(o)}")
+
+
 async def build_results_embed(days: int = 1):
-    """Two-part results post: yesterday's settled slate, plus the running
-    all-time track record so the feed always shows where the model stands."""
+    """Official results recap: yesterday's posted plays, the all-time posted
+    record, and the model records shown apart (they measure the model, not bets).
+
+    Reads the same feeds as the site: /api/results/recent (every posted play,
+    graded at the posted line, price and stake), /api/plays for the all-time
+    posted record and /api/perf/summary for the model records. It used to read
+    /api/accuracy, the straight-up model accuracy across every game, which
+    showed numbers (e.g. 18-2 college basketball) the posted record never had."""
     async with aiohttp.ClientSession() as session:
         try:
-            day = await fetch_json(session, "/api/accuracy", params={"days": days}, timeout=25)
+            feed = await fetch_json(session, "/api/results/recent", params={"days": 4}, timeout=30)
         except Exception:
             log.exception("results recap fetch failed")
             return None
-        # all-time units need a wide window (units are always windowed)
-        alltime = {}
+        rec = {}
         try:
-            alltime = await fetch_json(session, "/api/accuracy",
-                                       params={"days": 36500}, timeout=30)
+            rec = (await fetch_json(session, "/api/plays", timeout=25)).get("record") or {}
         except Exception:
-            log.warning("all-time accuracy fetch failed; showing window only")
+            log.warning("results recap: /api/plays fetch failed")
+        groups = {}
+        try:
+            groups = (await fetch_json(session, "/api/perf/summary", timeout=25)).get("groups") or {}
+        except Exception:
+            log.warning("results recap: /api/perf/summary fetch failed")
 
-    ov = day.get("overall", {}) or {}
-    av = (alltime.get("overall", {}) or {}) if alltime else {}
+    # The slate this recap covers: yesterday in Central time (the morning post),
+    # else the most recent finished slate before today.
+    ct_today = (now_utc() - timedelta(hours=6)).date()
+    want = (ct_today - timedelta(days=days)).isoformat()
+    slates = [d for d in (feed.get("days") or []) if str(d.get("date")) < ct_today.isoformat()]
+    slate = next((d for d in slates if d.get("date") == want), slates[0] if slates else None)
 
-    window_label = "Yesterday" if days == 1 else f"Last {days} days"
-    # Results recap is a marquee post → gold. If the window's net units are
-    # known, tint it green/red by whether the day was up or down.
-    _u = ov.get("units_30d")
-    _recap_color = LL.RECAP
-    if isinstance(_u, (int, float)):
-        _recap_color = LL.for_units(_u)
+    units = (slate or {}).get("units")
     embed = discord.Embed(
-        title="📊 Official Results",
-        description="Every graded pick, win or lose. Units count only recommended +EV wagers.",
-        color=_recap_color, timestamp=now_utc(),
+        title="\U0001F4CA Official Results",
+        description=("Every posted play, graded at the line, price and stake it was posted at. "
+                     "Wins and losses both count, nothing deleted."),
+        color=(LL.for_units(units) if isinstance(units, (int, float)) else LL.RECAP),
+        timestamp=now_utc(),
     )
 
-    # --- window (yesterday) ---
-    w_w = ov.get("wins_30d", 0)
-    w_l = ov.get("losses_30d", 0)
-    w_u = ov.get("units_30d")
-    w_roi = ov.get("roi_30d")
-    w_n = ov.get("priced_30d", 0)
-    w_pct = round(100 * w_w / (w_w + w_l), 1) if (w_w + w_l) else None
-    if (w_w + w_l) or w_n:
-        val = f"**{w_w}-{w_l}**" + (f" ({w_pct}%)" if w_pct is not None else "")
-        if isinstance(w_u, (int, float)) and w_n:
-            val += f"\n**{w_u:+.2f}u** on {w_n} wager(s)"
-            if isinstance(w_roi, (int, float)):
-                val += f" · {w_roi:+.1f}% ROI"
+    if slate and slate.get("picks"):
+        try:
+            lab = datetime.strptime(slate["date"], "%Y-%m-%d").strftime("%a, %b %-d")
+        except Exception:
+            lab = slate.get("date")
+        val = f"**{slate.get('record')}** \u00b7 **{units:+.2f}u**"
+        if isinstance(slate.get("roi_pct"), (int, float)):
+            val += f" \u00b7 {slate['roi_pct']:+.1f}% ROI"
+        embed.add_field(name=f"\U0001F5D3\uFE0F {lab}", value=val, inline=False)
+        # every play on the slate, so the recap is checkable line by line
+        rows = []
+        for p in slate["picks"][:15]:
+            ic = {"win": "\u2705", "loss": "\u274C", "push": "\u2796"}.get(p.get("result"), "\u2022")
+            st = p.get("stake")
+            st_txt = f"{st:g}u" if isinstance(st, (int, float)) else ""
+            rows.append(f"{ic} {p.get('pick','')} {_fmt_odds(p.get('odds'))} \u00b7 "
+                        f"{(p.get('sport') or '').upper()} \u00b7 {st_txt} \u00b7 {p.get('units', 0):+.2f}u")
+        if len(slate["picks"]) > 15:
+            rows.append(f"+{len(slate['picks']) - 15} more on the site")
+        embed.add_field(name="Every posted play", value="\n".join(rows)[:1024], inline=False)
+        # by sport, from the same plays
+        by = {}
+        for p in slate["picks"]:
+            b = by.setdefault(p.get("sport") or "", [0, 0, 0, 0.0])
+            b[0] += p.get("result") == "win"; b[1] += p.get("result") == "loss"
+            b[2] += p.get("result") == "push"; b[3] += p.get("units") or 0
+        lines = []
+        for sp, b in sorted(by.items(), key=lambda kv: kv[1][3], reverse=True):
+            emoji, label, _ = SPORT_LABEL_MAP.get(sp, ("", sp.upper(), ""))
+            lines.append(f"{emoji} **{label}** \u2014 {b[0]}-{b[1]}" + (f"-{b[2]}" if b[2] else "") +
+                         f" \u00b7 {b[3]:+.2f}u")
+        if len(lines) > 1:
+            embed.add_field(name="By sport", value="\n".join(lines[:8]), inline=False)
     else:
-        val = "Nothing settled in this window."
-    embed.add_field(name=f"🗓️ {window_label}", value=val, inline=False)
+        embed.add_field(name="\U0001F5D3\uFE0F Yesterday", value="No posted plays settled.", inline=False)
 
-    # --- all-time running record ---
-    at_w = ov.get("alltime_wins", 0)
-    at_l = ov.get("alltime_losses", 0)
-    at_pct = ov.get("alltime_pct")
-    at_u = av.get("units_30d")
-    at_roi = av.get("roi_30d")
-    at_n = av.get("priced_30d", 0)
-    if at_w or at_l:
-        val = f"**{at_w}-{at_l}**" + (f" ({at_pct}%)" if at_pct is not None else "")
-        if isinstance(at_u, (int, float)) and at_n:
-            val += f"\n**{at_u:+.2f}u** on {at_n} graded wager(s)"
-            if isinstance(at_roi, (int, float)):
-                val += f" · {at_roi:+.1f}% ROI"
-        embed.add_field(name="📈 All-Time", value=val, inline=False)
+    if rec and (rec.get("w") or rec.get("l")):
+        val = (f"**{rec['w']}-{rec['l']}" + (f"-{rec['pushes']}" if rec.get("pushes") else "") +
+               f"** \u00b7 **{(rec.get('units') or 0):+.2f}u**")
+        if isinstance(rec.get("roi_pct"), (int, float)):
+            val += f" \u00b7 {rec['roi_pct']:+.1f}% ROI"
+        if isinstance(rec.get("beat_close_pct"), (int, float)) and rec.get("clv_n"):
+            val += f"\nBeat the closing line on {rec['beat_close_pct']:g}% of {rec['clv_n']}"
+        embed.add_field(name="\U0001F4C8 Posted plays, all-time", value=val, inline=False)
 
-    # --- per-sport for the window ---
-    lines = []
-    for sp, sdata in sorted((day.get("by_sport", {}) or {}).items(),
-                            key=lambda kv: (kv[1].get("units_30d") or 0), reverse=True):
-        emoji, label, _ = SPORT_LABEL_MAP.get(sp, ("", sp.upper(), ""))
-        u = sdata.get("units_30d")
-        n = sdata.get("priced_30d", 0)
-        sw, sl = sdata.get("wins_30d", 0), sdata.get("losses_30d", 0)
-        if (sw + sl) == 0 and not n:
-            continue
-        line = f"{emoji} **{label}** — {sw}-{sl}"
-        if n and isinstance(u, (int, float)):
-            line += f" · {u:+.2f}u"
-        lines.append(line)
-    if lines:
-        embed.add_field(name=f"By sport ({window_label.lower()})",
-                        value="\n".join(lines[:8]), inline=False)
+    mod = []
+    for k, lab in (("S", "Spreads, every game vs the opener"), ("M", "+EV moneylines")):
+        g = groups.get(k) or {}
+        if g.get("w") or g.get("l"):
+            mod.append(f"{lab}: {g['w']}-{g['l']} \u00b7 {g.get('units', 0):+.2f}u")
+    if mod:
+        embed.add_field(name="\U0001F9E0 Model records (measure the model, not bets)",
+                        value="\n".join(mod), inline=False)
 
-    embed.set_footer(text="Full track record • thelinelogic.com")
+    embed.set_footer(text="Every result, filterable \u2022 thelinelogic.com/#record")
     return embed
 
 
@@ -906,8 +927,9 @@ _graded_seeded = False
 
 
 def _graded_key(day_date, p) -> str:
-    """Stable id for a settled pick so it's posted exactly once."""
-    return f"{day_date}|{(p.get('sport') or '').lower()}|{p.get('pick') or ''}"
+    """Stable id for a settled play so it's posted exactly once. The feed's own
+    key (date|sport|game|market) when it sends one."""
+    return p.get("key") or f"{day_date}|{(p.get('sport') or '').lower()}|{p.get('pick') or ''}"
 
 
 async def _fetch_graded(days: int = 1):
@@ -963,22 +985,29 @@ async def graded_results_feed():
             if key in _graded_seen:
                 continue
             _graded_seen.add(key)
-            won = bool(p.get("won"))
+            res = p.get("result") or ("win" if p.get("won") else "loss")
             sport = (p.get("sport") or "").upper()
             prob = p.get("prob")
+            head = {"win": "\u2705 Win", "loss": "\u274C Loss", "push": "\u2796 Push"}.get(res, "\u274C Loss")
+            price = _fmt_odds(p.get("odds"))
             e = discord.Embed(
-                title=("✅ Win" if won else "❌ Loss") + f" — {p.get('pick','')}",
-                color=(LL.WIN if won else LL.LOSS),
+                title=f"{head} \u2014 {p.get('pick','')}" + (f" ({price})" if price else ""),
+                color=LL.for_result(res),
                 timestamp=now_utc(),
             )
             bits = []
             if sport:
                 bits.append(sport)
+            st = p.get("stake")
+            if isinstance(st, (int, float)):
+                bits.append(f"{st:g}u")
+            if isinstance(p.get("units"), (int, float)):
+                bits.append(f"{p['units']:+.2f}u")
             if prob is not None:
                 bits.append(f"model had it {prob}%")
             if bits:
-                e.description = " · ".join(bits)
-            e.set_footer(text="Graded automatically — wins and losses both posted • thelinelogic.com")
+                e.description = " \u00b7 ".join(bits)
+            e.set_footer(text="Graded at the posted line and price \u2014 wins and losses both posted \u2022 thelinelogic.com")
             try:
                 await channel.send(embed=e)
                 posted += 1
