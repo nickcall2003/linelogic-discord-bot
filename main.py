@@ -343,9 +343,14 @@ async def build_daily_card():
                 if not slate:
                     return None, None
 
+    pro_n = 0
     if official is not None:
-        edges = [dict(p, market_odds=p.get("price")) for p in (official.get("plays") or [])
-                 if not p.get("result")]
+        pend = [p for p in (official.get("plays") or []) if not p.get("result")]
+        if official.get("paywall"):
+            # Line Logic Pro: the public card shows the free play only
+            pro_n = sum(1 for p in pend if p.get("locked") or not p.get("free_play"))
+            pend = [p for p in pend if p.get("free_play") and not p.get("locked")]
+        edges = [dict(p, market_odds=p.get("price")) for p in pend if not p.get("locked")]
     else:
         picks = data.get("picks", []) or []
         edges = [p for p in picks
@@ -365,7 +370,9 @@ async def build_daily_card():
     if edges:
         embed = discord.Embed(
             title="📈 Today's Line Logic Model",
-            description=(f"{len(edges)} official play{'s' if len(edges) != 1 else ''} posted so far today, locked and "
+            description=("Today's free play, locked and graded at this price. Line Logic Pro gets every play the "
+                         "moment it posts." if (official is not None and official.get("paywall")) else
+                         f"{len(edges)} official play{'s' if len(edges) != 1 else ''} posted so far today, locked and "
                          f"graded at these prices. More post through the day as the model finds them."
                          if official is not None else
                          f"Top {len(edges)} value play{'s' if len(edges) != 1 else ''} the model found today."),
@@ -390,13 +397,19 @@ async def build_daily_card():
     else:
         embed = discord.Embed(
             title="📈 Today's Line Logic Model",
-            description=("No official plays posted yet today. The model only posts when it finds a real edge "
+            description=((f"{pro_n} Line Logic Pro play{'s' if pro_n != 1 else ''} posted so far today. Each one "
+                          "unlocks in the plays channel when its game ends.") if pro_n else
+                         "No official plays posted yet today. The model only posts when it finds a real edge "
                          "at a real price, and they land in the alerts channel the moment it does. "
                          "No play is better than a bad play."),
             color=BRAND_COLOR,
             timestamp=now_utc(),
         )
 
+    if pro_n:
+        embed.add_field(name=f"🔒 {pro_n} more Line Logic Pro play{'s' if pro_n != 1 else ''}",
+                        value=f"Each one unlocks in the plays channel when its game ends. Every play, live: {PRO_URL}",
+                        inline=False)
     if slate_bits:
         embed.add_field(name="On the board today", value="\n".join(slate_bits), inline=False)
     embed.add_field(
@@ -1245,6 +1258,15 @@ PLAYS_FEED_INTERVAL_MIN = int(os.environ.get("PLAYS_FEED_INTERVAL_MIN", "3"))
 PLAYS_CHANNEL_ID = int(os.environ.get("CHANNEL_PLAYS") or os.environ.get("CHANNEL_EDGE_ALERTS")
                        or os.environ.get("CHANNEL_DAILY_MODEL") or "0")
 TOP_PLAY_UNITS = float(os.environ.get("TOP_PLAY_UNITS", "2"))
+# Line Logic Pro. With the site's paywall on, only the day's free play goes to
+# the public plays channel in full. Every other play goes to CHANNEL_PRO_PLAYS
+# (a channel only your Pro role can see); the public channel gets a locked
+# teaser that turns into the full receipt once the game is graded.
+# LL_PLAYS_KEY must match PLAYS_BOT_KEY on the website, or the feed only sees
+# the free play.
+PRO_PLAYS_CHANNEL_ID = int(os.environ.get("CHANNEL_PRO_PLAYS", "0"))
+LL_PLAYS_KEY = os.environ.get("LL_PLAYS_KEY", "").strip()
+PRO_URL = os.environ.get("PRO_URL", "https://www.thelinelogic.com/#pro")
 SITE_URL = os.environ.get("SITE_URL", "https://www.thelinelogic.com").rstrip("/")
 _PLAYS_STATE_PATH = os.environ.get("PLAYS_STATE_PATH", "plays_state.json")
 _plays_state = {"seen": [], "msgs": {}}
@@ -1423,6 +1445,8 @@ async def _fetch_plays(session, day) -> dict:
     headers = {"X-LL-Bot": "plays"}
     if LINE_LOGIC_API_KEY:
         headers["Authorization"] = f"Bearer {LINE_LOGIC_API_KEY}"
+    if LL_PLAYS_KEY:
+        headers["X-LL-Key"] = LL_PLAYS_KEY
     async with session.get(url, params={"date": day.isoformat()}, headers=headers,
                            timeout=aiohttp.ClientTimeout(total=25)) as resp:
         resp.raise_for_status()
@@ -1438,7 +1462,9 @@ async def scan_plays() -> int:
         for d in (today - timedelta(days=1), today):
             try:
                 data = await _fetch_plays(session, d)
-                plays.extend(data.get("plays") or [])
+                for p in data.get("plays") or []:
+                    p["_paywall"] = bool(data.get("paywall"))
+                    plays.append(p)
             except Exception:
                 log.warning("plays feed: fetch %s failed", d)
     seen = set(_plays_state["seen"])
@@ -1454,13 +1480,18 @@ async def scan_plays() -> int:
         return 0
     main_ch = await _resolve_channel(PLAYS_CHANNEL_ID)
     whale_ch = await _resolve_channel(EDGE_ALERTS_CHANNEL_ID)
+    pro_ch = await _resolve_channel(PRO_PLAYS_CHANNEL_ID) if PRO_PLAYS_CHANNEL_ID else None
     for p in sorted(plays, key=lambda x: -(x.get("edge_pct") or 0)):
         key = _play_key(p)
         state = _play_state(p)
+        gated = bool(p.get("_paywall") and not p.get("free_play")) or bool(p.get("locked"))
         if key not in seen:
             seen.add(key)
             if p.get("result"):
                 continue                      # graded before we ever saw it
+            if gated:
+                posted += await _post_gated(p, key, state, main_ch, pro_ch)
+                continue
             stake = p.get("stake_u")
             top = isinstance(stake, (int, float)) and stake >= TOP_PLAY_UNITS
             ch = (whale_ch if (top and whale_ch) else main_ch)
@@ -1478,7 +1509,10 @@ async def scan_plays() -> int:
             except Exception:
                 log.warning("play alert send failed", exc_info=True)
             continue
+        await _unlock_teaser(p, key, state)
         ref = _plays_state["msgs"].get(key)
+        if p.get("locked"):
+            continue                          # no key: nothing to show until it's graded
         if not ref or ref.get("state") == state or ref.get("state") in ("win", "loss", "push"):
             continue
         try:
@@ -1496,6 +1530,67 @@ async def scan_plays() -> int:
     if posted:
         await bot_log(f"Posted {posted} new official play(s).")
     return posted
+
+
+def _play_teaser_embed(p) -> discord.Embed:
+    sport = str(p.get("sport", "")).upper()
+    kind = {"spread": "Spread", "moneyline": "Moneyline", "draw": "Draw"}.get(p.get("kind"), "Play")
+    stake = p.get("stake_u")
+    e = discord.Embed(
+        title=f"🔒 New Line Logic Pro play · {sport}",
+        description=(f"{kind}{f' · {stake:g}u' if isinstance(stake, (int, float)) else ''}\n"
+                     "Pro members have it now with the price and the number it's playable to. "
+                     "It unlocks right here when the game ends, win or lose."),
+        color=BRAND_COLOR, timestamp=now_utc())
+    e.set_footer(text="One play a day is free for everyone • thelinelogic.com")
+    return e
+
+
+def _pro_view() -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    v.add_item(discord.ui.Button(label="Get Line Logic Pro", url=PRO_URL))
+    return v
+
+
+async def _post_gated(p, key, state, main_ch, pro_ch) -> int:
+    """A Pro play: in full to the Pro channel, a locked teaser to the public one."""
+    n = 0
+    if pro_ch is not None and not p.get("locked"):
+        try:
+            msg = await pro_ch.send(content=role_mention(str(p.get("sport", "")).lower()) or None,
+                                    embed=_play_embed(p, state), view=_play_view(p, graded=False))
+            _plays_state["msgs"][key] = {"ch": pro_ch.id, "msg": msg.id, "state": state}
+            n += 1
+            await asyncio.sleep(1)
+        except Exception:
+            log.warning("pro play send failed", exc_info=True)
+    if main_ch is not None:
+        try:
+            msg = await main_ch.send(embed=_play_teaser_embed(p), view=_pro_view())
+            _plays_state["msgs"][key + "|pub"] = {"ch": main_ch.id, "msg": msg.id, "state": "locked"}
+            await asyncio.sleep(1)
+        except Exception:
+            log.warning("pro teaser send failed", exc_info=True)
+    return n
+
+
+async def _unlock_teaser(p, key, state):
+    """Once a Pro play is graded, its public teaser becomes the full receipt."""
+    ref = _plays_state["msgs"].get(key + "|pub")
+    if not ref or ref.get("state") in ("win", "loss", "push") or state not in ("win", "loss", "push"):
+        return
+    if p.get("locked") or not p.get("pick"):
+        return
+    try:
+        ch = await _resolve_channel(ref["ch"])
+        msg = await ch.fetch_message(ref["msg"])
+        e = _play_embed(p, state)
+        e.title = ("🔓 Unlocked · " + (e.title or ""))[:256]
+        await msg.edit(embed=e, view=_play_view(p, graded=True))
+        await asyncio.sleep(1)
+    except Exception:
+        log.warning("teaser unlock failed", exc_info=True)
+    ref["state"] = state
 
 
 @tasks.loop(minutes=PLAYS_FEED_INTERVAL_MIN)
