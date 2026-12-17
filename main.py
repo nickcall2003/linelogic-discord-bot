@@ -1369,10 +1369,13 @@ def _play_embed(p, state: str) -> discord.Embed:
     if isinstance(p.get("edge_pct"), (int, float)):
         embed.add_field(name="Edge", value=f"**+{p['edge_pct']:.1f}%**", inline=True)
     if isinstance(p.get("prob"), (int, float)):
-        lab = "to cover" if kind == "spread" else ("draw" if kind == "draw" else "to win")
+        lab = ("to cover" if kind == "spread" else "draw" if kind == "draw"
+               else "to hit" if kind == "prop" else "to win")
         embed.add_field(name="Model", value=f"{round(p['prob'] * 100)}% {lab}", inline=True)
     if kind == "spread" and p.get("model_line") is not None:
         embed.add_field(name="Model line", value=_fmt_line(p["model_line"]), inline=True)
+    if kind == "prop" and p.get("model_line") is not None:
+        embed.add_field(name="Projection", value=f"{p['model_line']:g}", inline=True)
     pt = _playable_txt(p)
     if pt and state not in ("win", "loss", "push"):
         embed.add_field(name="Playable to", value=f"**{pt}**", inline=True)
@@ -1534,7 +1537,8 @@ async def scan_plays() -> int:
 
 def _play_teaser_embed(p) -> discord.Embed:
     sport = str(p.get("sport", "")).upper()
-    kind = {"spread": "Spread", "moneyline": "Moneyline", "draw": "Draw"}.get(p.get("kind"), "Play")
+    kind = {"spread": "Spread", "moneyline": "Moneyline", "draw": "Draw",
+            "prop": "Player prop"}.get(p.get("kind"), "Play")
     stake = p.get("stake_u")
     e = discord.Embed(
         title=f"🔒 New Line Logic Pro play · {sport}",
